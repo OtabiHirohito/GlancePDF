@@ -14,7 +14,7 @@
 
     <WindowChrome.WindowChrome>
         <WindowChrome CaptionHeight="36" 
-                      ResizeBorderThickness="8" 
+                      ResizeBorderThickness="6" 
                       GlassFrameThickness="0" 
                       CornerRadius="12"/>
     </WindowChrome.WindowChrome>
@@ -456,7 +456,9 @@
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
                               Padding="4,4,2,4"
-                              Visibility="Collapsed">
+                              Margin="0,0,2,0"
+                              Visibility="Collapsed"
+                              WindowChrome.IsHitTestVisibleInChrome="True">
                     <WrapPanel x:Name="ThumbnailPanel"
                                Orientation="Horizontal"/>
                 </ScrollViewer>
