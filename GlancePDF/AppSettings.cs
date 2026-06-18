@@ -14,6 +14,7 @@ namespace GlancePDF
         public bool IsZoomEnabled { get; set; } = false;
         public double ZoomX { get; set; } = 0.5; // 0.0 to 1.0 (Center default)
         public double ZoomY { get; set; } = 0.0; // 0.0 to 1.0 (Top default)
+        public int MaxSearchDepth { get; set; } = 0; // 0: current folder, 1+: subfolders depth
 
         private static readonly string SettingsPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),

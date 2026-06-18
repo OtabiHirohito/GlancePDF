@@ -97,6 +97,11 @@ namespace GlancePDF
             ZoomButton.IsChecked = _settings.IsZoomEnabled;
             ZoomXSlider.Value = _settings.ZoomX;
             ZoomYSlider.Value = _settings.ZoomY;
+
+            if (DepthComboBox != null)
+            {
+                DepthComboBox.SelectedIndex = Math.Clamp(_settings.MaxSearchDepth, 0, 5);
+            }
         }
 
         /// <summary>UI上の現在の状態を設定オブジェクトへ同期</summary>
@@ -113,6 +118,18 @@ namespace GlancePDF
             _settings.IsZoomEnabled = ZoomButton.IsChecked ?? false;
             _settings.ZoomX = ZoomXSlider.Value;
             _settings.ZoomY = ZoomYSlider.Value;
+            _settings.MaxSearchDepth = DepthComboBox?.SelectedIndex ?? 0;
+        }
+
+        private void DepthComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_settings == null || DepthComboBox == null) return;
+            
+            _settings.MaxSearchDepth = DepthComboBox.SelectedIndex;
+            if (!string.IsNullOrEmpty(_currentDirectory))
+            {
+                _ = LoadDirectoryAsync(_currentDirectory, forceReload: true);
+            }
         }
 
         #endregion
@@ -319,11 +336,21 @@ namespace GlancePDF
 
             CurrentPathText.Text = directoryPath;
 
-            // ファイルリスト取得（エクスプローラーの状態を優先取得、失敗時はDirectory.GetFiles）
-            var state = ExplorerWatcher.GetExplorerState(_watcher.TargetHwnd);
-            string[] pdfFiles = (state.Path == directoryPath && state.Files.Count > 0)
-                ? state.Files.ToArray()
-                : Directory.GetFiles(directoryPath, "*.pdf", SearchOption.TopDirectoryOnly).OrderBy(f => f).ToArray();
+            // ファイルリスト取得
+            string[] pdfFiles;
+            if (_settings.MaxSearchDepth == 0)
+            {
+                // 階層0の場合はエクスプローラー同期を優先
+                var state = ExplorerWatcher.GetExplorerState(_watcher.TargetHwnd);
+                pdfFiles = (state.Path == directoryPath && state.Files.Count > 0)
+                    ? state.Files.ToArray()
+                    : Directory.GetFiles(directoryPath, "*.pdf", SearchOption.TopDirectoryOnly).OrderBy(f => f).ToArray();
+            }
+            else
+            {
+                // 階層1以上の場合は再帰検索
+                pdfFiles = await Task.Run(() => GetPdfFilesRecursive(directoryPath, _settings.MaxSearchDepth));
+            }
 
             if (pdfFiles.Length == 0)
             {
@@ -477,6 +504,52 @@ namespace GlancePDF
             catch (Exception ex)
             {
                 MessageBox.Show($"PDFを開けませんでした:\n{ex.Message}", "エラー", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        /// <summary>指定された階層まで再帰的にPDFファイルを検索します</summary>
+        private string[] GetPdfFilesRecursive(string path, int maxDepth)
+        {
+            var fileList = new List<(string Path, int Depth)>();
+            try
+            {
+                SearchDirectory(path, 0);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Search error: {ex.Message}");
+            }
+
+            // 階層が浅い順（Depthの昇順）、次にファイルパス順でソート
+            return fileList.OrderBy(x => x.Depth)
+                           .ThenBy(x => x.Path)
+                           .Select(x => x.Path)
+                           .ToArray();
+
+            void SearchDirectory(string dir, int currentDepth)
+            {
+                // PDFファイルを追加
+                try
+                {
+                    foreach (var f in Directory.GetFiles(dir, "*.pdf", SearchOption.TopDirectoryOnly))
+                    {
+                        fileList.Add((f, currentDepth));
+                    }
+                }
+                catch { /* アクセス拒否などは無視 */ }
+
+                // 階層制限内であればサブフォルダを探索
+                if (currentDepth < maxDepth)
+                {
+                    try
+                    {
+                        foreach (var subDir in Directory.GetDirectories(dir))
+                        {
+                            SearchDirectory(subDir, currentDepth + 1);
+                        }
+                    }
+                    catch { /* アクセス拒否などは無視 */ }
+                }
             }
         }
 
