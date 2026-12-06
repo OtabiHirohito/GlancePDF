@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 using PdfiumViewer;
@@ -65,17 +67,44 @@ namespace GlancePDF
 
         /// <summary>
         /// PDFファイルの1ページ目を非同期でサムネイルとして生成します。
+        /// 生成済みの画像はキャッシュから即座に返します。
         /// </summary>
         /// <param name="pdfPath">対象のPDFファイルパス</param>
         /// <param name="targetWidth">サムネイルの基本横幅(px)</param>
         /// <param name="isZoomEnabled">部分拡大表示を有効にするか</param>
         /// <param name="zoomX">拡大の中心横位置 (0.0 - 1.0)</param>
         /// <param name="zoomY">拡大の中心縦位置 (0.0 - 1.0)</param>
+        /// <param name="cancellationToken">キャンセル用トークン</param>
         /// <returns>生成されたBitmapSource。失敗時はnull。</returns>
-        public static async Task<BitmapSource?> GenerateAsync(string pdfPath, int targetWidth = 180, bool isZoomEnabled = false, double zoomX = 0.5, double zoomY = 0.0)
+        public static async Task<BitmapSource?> GenerateAsync(
+            string pdfPath,
+            int targetWidth = 180,
+            bool isZoomEnabled = false,
+            double zoomX = 0.5,
+            double zoomY = 0.0,
+            CancellationToken cancellationToken = default)
         {
-            // レンダリングはCPU負荷が高いため、完全に別スレッドで実行
-            return await Task.Run(() => Generate(pdfPath, targetWidth, isZoomEnabled, zoomX, zoomY));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // キャッシュ確認（ファイルI/Oを含む）とレンダリングはUIスレッドを塞がないよう別スレッドで実行
+            return await Task.Run(() =>
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+
+                string cacheKey = ThumbnailCache.CreateKey(pdfPath, targetWidth, isZoomEnabled, zoomX, zoomY);
+                if (ThumbnailCache.TryGet(cacheKey, out var cached) && cached != null)
+                {
+                    return cached;
+                }
+
+                var result = Generate(pdfPath, targetWidth, isZoomEnabled, zoomX, zoomY);
+                if (result != null)
+                {
+                    ThumbnailCache.Store(cacheKey, result);
+                }
+
+                return result;
+            }, cancellationToken).ConfigureAwait(false);
         }
 
         #endregion
@@ -242,9 +271,57 @@ namespace GlancePDF
 
         /// <summary>
         /// System.Drawing.Bitmap を WPF の BitmapSource に変換します（別スレッドからの安全なアクセスのためFreeze）。
+        /// PNGエンコード/デコードを挟まず、ピクセルバッファを直接コピーする高速パスを使用します。
         /// </summary>
         private static BitmapSource ConvertBitmapToBitmapSource(Image image)
         {
+            if (image is Bitmap bitmap)
+            {
+                Bitmap? converted = null;
+                try
+                {
+                    Bitmap source = bitmap;
+
+                    // キャッシュとWPF側の形式をBgra32に統一する
+                    if (bitmap.PixelFormat != PixelFormat.Format32bppArgb)
+                    {
+                        converted = bitmap.Clone(new Rectangle(0, 0, bitmap.Width, bitmap.Height), PixelFormat.Format32bppArgb);
+                        source = converted;
+                    }
+
+                    var data = source.LockBits(
+                        new Rectangle(0, 0, source.Width, source.Height),
+                        ImageLockMode.ReadOnly,
+                        PixelFormat.Format32bppArgb);
+
+                    try
+                    {
+                        int stride = data.Stride;
+                        int height = source.Height;
+                        byte[] pixels = new byte[stride * height];
+                        Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+
+                        double dpiX = source.HorizontalResolution > 0 ? source.HorizontalResolution : 96;
+                        double dpiY = source.VerticalResolution > 0 ? source.VerticalResolution : 96;
+
+                        var bitmapSource = BitmapSource.Create(
+                            source.Width, height, dpiX, dpiY,
+                            System.Windows.Media.PixelFormats.Bgra32, null, pixels, stride);
+                        bitmapSource.Freeze(); // UIスレッド以外からもアクセス可能にする
+                        return bitmapSource;
+                    }
+                    finally
+                    {
+                        source.UnlockBits(data);
+                    }
+                }
+                finally
+                {
+                    converted?.Dispose();
+                }
+            }
+
+            // Bitmap以外（通常は到達しない）は従来のPNG経由でフォールバック
             using var ms = new MemoryStream();
             image.Save(ms, ImageFormat.Png);
             ms.Seek(0, SeekOrigin.Begin);
@@ -254,8 +331,7 @@ namespace GlancePDF
             bitmapImage.CacheOption = BitmapCacheOption.OnLoad;
             bitmapImage.StreamSource = ms;
             bitmapImage.EndInit();
-            bitmapImage.Freeze(); // UIスレッド以外からもアクセス可能にする
-            
+            bitmapImage.Freeze();
             return bitmapImage;
         }
 

@@ -21,19 +21,18 @@
 
     <Window.Resources>
         <!-- サムネイルカードスタイル -->
+        <!-- 常時DropShadowEffectを付けると大量表示時に描画が重くなるため、ホバー時のみ適用する -->
         <Style x:Key="ThumbCardStyle" TargetType="Border">
             <Setter Property="Background" Value="{StaticResource BgCardBrush}"/>
             <Setter Property="CornerRadius" Value="10"/>
             <Setter Property="Margin" Value="4"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Effect">
-                <Setter.Value>
-                    <DropShadowEffect Color="#000000" BlurRadius="12" ShadowDepth="3" Opacity="0.4"/>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="BorderBrush" Value="#2A2F45"/>
+            <Setter Property="BorderThickness" Value="1"/>
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
                     <Setter Property="Background" Value="{StaticResource BgCardHoverBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource AccentBlueBrush}"/>
                     <Setter Property="Effect">
                         <Setter.Value>
                             <DropShadowEffect Color="#4F8EF7" BlurRadius="20" ShadowDepth="0" Opacity="0.5"/>
@@ -577,6 +576,8 @@
                               Padding="4,4,2,4"
                               Margin="0,0,2,0"
                               Visibility="Collapsed"
+                              ScrollChanged="ThumbScrollViewer_ScrollChanged"
+                              SizeChanged="ThumbScrollViewer_SizeChanged"
                               WindowChrome.IsHitTestVisibleInChrome="True">
                     <WrapPanel x:Name="ThumbnailPanel"
                                Orientation="Horizontal"/>

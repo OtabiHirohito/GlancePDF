@@ -11,6 +11,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace GlancePDF
 {
@@ -29,6 +30,26 @@ namespace GlancePDF
         // 非同期処理制御
         private CancellationTokenSource? _loadCts;   // PDFロードキャンセル用
         private CancellationTokenSource? _sliderCts; // UI操作（スライダー）のデバウンス用
+
+        // サムネイルの遅延読み込み制御
+        private readonly SemaphoreSlim _thumbSemaphore =
+            new(Math.Clamp(Environment.ProcessorCount / 2, 2, 4)); // Pdfiumの同時レンダリング数
+        private readonly Dictionary<string, ThumbnailCardState> _thumbCards = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<ThumbnailCardState> _thumbOrder = new();
+        private int _thumbGeneration;                // 設定変更時に増加する世代番号
+        private int _thumbTotal;                     // 対象PDF数
+        private int _thumbLoaded;                    // 表示済みサムネイル数
+        private bool _viewportRequestScheduled;
+        private bool _isClosed;
+        private DateTime _lastStatusUpdateUtc = DateTime.MinValue;
+
+        private sealed class ThumbnailCardState
+        {
+            public Border Card { get; init; } = null!;
+            public string Path { get; init; } = string.Empty;
+            public int LoadedGeneration { get; set; } = -1;
+            public CancellationTokenSource? LoadCts { get; set; }
+        }
 
         // 設定・状態
         private int _thumbSize = 160;                // 基本サムネイルサイズ
@@ -58,9 +79,11 @@ namespace GlancePDF
             // 終了時のリソース解放
             Closed += (_, _) => 
             {
+                _isClosed = true;
                 _watcher.Dispose();
                 _sliderCts?.Cancel();
                 _loadCts?.Cancel();
+                foreach (var state in _thumbCards.Values) state.LoadCts?.Cancel();
             };
         }
 
@@ -318,7 +341,7 @@ namespace GlancePDF
 
         /// <summary>ディレクトリ内のPDFを読み込み、サムネイルを生成・配置します。</summary>
         /// <param name="directoryPath">対象パス</param>
-        /// <param name="forceReload">キャッシュを無視して強制再読込するか</param>
+        /// <param name="forceReload">ファイル一覧を再取得して強制的に再読込するか</param>
         /// <param name="updateOnly">枠（プレースホルダー）を作らず、既存の画像のみを更新するか</param>
         private async Task LoadDirectoryAsync(string directoryPath, bool forceReload = false, bool updateOnly = false)
         {
@@ -333,6 +356,14 @@ namespace GlancePDF
             _loadCts?.Dispose();
             _loadCts = new CancellationTokenSource();
             var ct = _loadCts.Token;
+
+            // 前世代のサムネイル生成をキャンセルし、新しい世代を開始
+            foreach (var state in _thumbCards.Values)
+            {
+                state.LoadCts?.Cancel();
+            }
+            int generation = ++_thumbGeneration;
+            _thumbLoaded = 0;
 
             CurrentPathText.Text = directoryPath;
 
@@ -352,10 +383,15 @@ namespace GlancePDF
                 pdfFiles = await Task.Run(() => GetPdfFilesRecursive(directoryPath, _settings.MaxSearchDepth));
             }
 
+            if (ct.IsCancellationRequested) return;
+
             if (pdfFiles.Length == 0)
             {
                 ThumbnailPanel.Children.Clear();
+                _thumbCards.Clear();
+                _thumbOrder.Clear();
                 ShowState("nopdf");
+                SetStatusBar("このフォルダにPDFファイルはありません");
                 return;
             }
 
@@ -364,58 +400,206 @@ namespace GlancePDF
             {
                 ShowState("thumbs");
                 ThumbnailPanel.Children.Clear();
-                
-                // プレースホルダーを先に追加して「順序」を確定させる（並列処理での順不同対策）
+                _thumbCards.Clear();
+                _thumbOrder.Clear();
+
+                // プレースホルダーを先に追加して「順序」を確定させる
                 foreach (string pdfPath in pdfFiles)
                 {
                     AddThumbnailCard(pdfPath, null);
                 }
             }
-
-            int loaded = 0;
-            var tasks = new List<Task>();
-
-            // 各PDFのサムネイルを非同期かつ並列で生成
-            foreach (string pdfPath in pdfFiles)
+            else
             {
-                if (ct.IsCancellationRequested) break;
-
-                string path = pdfPath;
-                var task = Task.Run(async () =>
+                // サイズ/ズーム変更時は既存カードを新世代として再読み込み対象にする
+                foreach (var state in _thumbCards.Values)
                 {
-                    if (ct.IsCancellationRequested) return;
-                    
-                    // サムネイル生成実行
-                    var thumb = await PdfThumbnailGenerator.GenerateAsync(path, _thumbSize, _settings.IsZoomEnabled, _settings.ZoomX, _settings.ZoomY);
-
-                    await Dispatcher.InvokeAsync(() =>
-                    {
-                        if (ct.IsCancellationRequested) return;
-
-                        // 既存のカード（またはプレースホルダー）を更新
-                        UpdateThumbnailCard(path, thumb);
-                        
-                        loaded++;
-                        if (!updateOnly) SetStatusBar($"読み込み中... {loaded} / {pdfFiles.Length}");
-                    });
-                }, ct);
-
-                tasks.Add(task);
-
-                // 並列実行数を4に制限（UIレスポンスとCPU負荷のバランス）
-                if (tasks.Count >= 4)
-                {
-                    await Task.WhenAny(tasks);
-                    tasks.RemoveAll(t => t.IsCompleted);
+                    state.LoadedGeneration = -1;
                 }
             }
 
-            await Task.WhenAll(tasks);
-            if (ct.IsCancellationRequested) return;
+            _thumbTotal = pdfFiles.Length;
+            _lastStatusUpdateUtc = DateTime.MinValue;
 
-            // 完了処理
-            if (ThumbnailPanel.Children.Count == 0) ShowState("nopdf");
-            SetStatusBar($"完了 — {ThumbnailPanel.Children.Count} 件のPDFを表示しています");
+            if (!updateOnly)
+            {
+                SetStatusBar($"PDF {pdfFiles.Length} 件 — サムネイルを読み込み中...");
+            }
+
+            // レイアウトを確定させてから可視範囲のサムネイルだけを要求する
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Loaded);
+            if (ct.IsCancellationRequested || generation != _thumbGeneration) return;
+
+            RequestViewportThumbnails();
+        }
+
+        /// <summary>
+        /// 画面内（前後1画面分の余白を含む）のサムネイルだけを読み込みます。
+        /// 大量のPDFがあるフォルダでも、最初の表示を高速にするための遅延読み込みです。
+        /// </summary>
+        private void RequestViewportThumbnails()
+        {
+            if (_isClosed || _thumbCards.Count == 0) return;
+
+            var sessionToken = _loadCts?.Token ?? CancellationToken.None;
+            if (sessionToken.IsCancellationRequested) return;
+
+            double actualViewportHeight = ThumbScrollViewer.ViewportHeight;
+            double viewportHeight = actualViewportHeight > 0 ? actualViewportHeight : 600;
+            double offset = ThumbScrollViewer.VerticalOffset;
+
+            // 前後1画面分を先行して読み込む
+            double minY = offset - viewportHeight;
+            double maxY = offset + viewportHeight * 2;
+            int generation = _thumbGeneration;
+            int started = 0;
+
+            foreach (var state in _thumbOrder)
+            {
+                if (state.LoadedGeneration == generation) continue;
+
+                double top;
+                double height;
+                try
+                {
+                    top = state.Card.TranslatePoint(new Point(0, 0), ThumbnailPanel).Y;
+                    height = state.Card.ActualHeight > 0
+                        ? state.Card.ActualHeight
+                        : _thumbSize * 1.414 + 40;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (top + height < minY || top > maxY) continue;
+
+                EnsureThumbnailLoaded(state, generation, sessionToken);
+                started++;
+            }
+
+            // ビューポートが未確定などで対象が1件も無い場合は先頭から数件だけ読む
+            if (started == 0 && actualViewportHeight <= 0)
+            {
+                int fallback = 0;
+                foreach (var state in _thumbOrder)
+                {
+                    if (state.LoadedGeneration == generation) continue;
+                    EnsureThumbnailLoaded(state, generation, sessionToken);
+                    if (++fallback >= 12) break;
+                }
+            }
+        }
+
+        /// <summary>指定カードのサムネイル生成を（必要なら）開始します。</summary>
+        private void EnsureThumbnailLoaded(ThumbnailCardState state, int generation, CancellationToken sessionToken)
+        {
+            if (state.LoadedGeneration == generation) return;
+
+            // 同一カードの古い生成処理があればキャンセル（Disposeは各タスクの完了時に行う）
+            state.LoadCts?.Cancel();
+
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            state.LoadCts = cts;
+            state.LoadedGeneration = generation;
+
+            int width = _thumbSize;
+            bool zoomEnabled = _settings.IsZoomEnabled;
+            double zoomX = _settings.ZoomX;
+            double zoomY = _settings.ZoomY;
+
+            _ = LoadThumbnailAsync(state, generation, width, zoomEnabled, zoomX, zoomY, cts);
+        }
+
+        /// <summary>1枚分のサムネイルを生成してカードへ反映します。</summary>
+        private async Task LoadThumbnailAsync(
+            ThumbnailCardState state,
+            int generation,
+            int width,
+            bool zoomEnabled,
+            double zoomX,
+            double zoomY,
+            CancellationTokenSource cts)
+        {
+            var token = cts.Token;
+            try
+            {
+                await _thumbSemaphore.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    var thumb = await PdfThumbnailGenerator.GenerateAsync(
+                        state.Path, width, zoomEnabled, zoomX, zoomY, token).ConfigureAwait(false);
+
+                    if (thumb == null || token.IsCancellationRequested) return;
+
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (_isClosed || token.IsCancellationRequested) return;
+                        if (generation != _thumbGeneration) return;
+                        if (!_thumbCards.TryGetValue(state.Path, out var current) ||
+                            !ReferenceEquals(current, state)) return;
+
+                        // 既存のカード（またはプレースホルダー）を更新
+                        UpdateThumbnailCard(state.Path, thumb);
+
+                        _thumbLoaded++;
+                        UpdateLoadStatus(generation);
+                    });
+                }
+                finally
+                {
+                    _thumbSemaphore.Release();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Thumbnail load error for {state.Path}: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(state.LoadCts, cts)) state.LoadCts = null;
+                cts.Dispose();
+            }
+        }
+
+        private void UpdateLoadStatus(int generation)
+        {
+            if (generation != _thumbGeneration) return;
+
+            var now = DateTime.UtcNow;
+            if (_thumbLoaded < _thumbTotal && (now - _lastStatusUpdateUtc).TotalMilliseconds < 150) return;
+            _lastStatusUpdateUtc = now;
+
+            SetStatusBar(_thumbLoaded >= _thumbTotal
+                ? $"完了 — {_thumbTotal} 件のPDFを表示しています"
+                : $"表示中... {_thumbLoaded} / {_thumbTotal}（スクロールで続きを読み込みます）");
+        }
+
+        /// <summary>スクロール/リサイズ時に可視範囲の読み込みを予約します（連続イベントを間引く）。</summary>
+        private void ScheduleViewportRequest()
+        {
+            if (_isClosed || _viewportRequestScheduled) return;
+
+            _viewportRequestScheduled = true;
+            Dispatcher.InvokeAsync(() =>
+            {
+                _viewportRequestScheduled = false;
+                RequestViewportThumbnails();
+            }, DispatcherPriority.Background);
+        }
+
+        private void ThumbScrollViewer_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (e.VerticalChange == 0 && e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0) return;
+            ScheduleViewportRequest();
+        }
+
+        private void ThumbScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            ScheduleViewportRequest();
         }
 
         /// <summary>新しいサムネイルカードをパネルに追加</summary>
@@ -469,29 +653,27 @@ namespace GlancePDF
             card.Child = stack;
             card.MouseLeftButtonUp += (_, _) => OpenPdf(pdfPath);
 
-            // フェードインアニメーションで登場
-            card.Opacity = 0;
             ThumbnailPanel.Children.Add(card);
-            card.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            });
+
+            // 遅延読み込み用にカードとパスの対応を保持
+            var state = new ThumbnailCardState { Card = card, Path = pdfPath };
+            _thumbCards[pdfPath] = state;
+            _thumbOrder.Add(state);
         }
 
         /// <summary>既存のカードの画像を差し替え（再生成時やプレースホルダーからの更新用）</summary>
         private void UpdateThumbnailCard(string pdfPath, BitmapSource? thumb)
         {
-            var card = ThumbnailPanel.Children.OfType<Border>().FirstOrDefault(b => (string)b.Tag == pdfPath);
-            if (card?.Child is StackPanel stack && thumb != null)
-            {
-                var imgContainer = stack.Children.OfType<Border>().FirstOrDefault();
-                if (imgContainer != null)
-                {
-                    var image = new Image { Source = thumb, Stretch = Stretch.Uniform };
-                    RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
-                    imgContainer.Child = image;
-                }
-            }
+            if (thumb == null) return;
+            if (!_thumbCards.TryGetValue(pdfPath, out var state)) return;
+            if (state.Card.Child is not StackPanel stack) return;
+
+            var imgContainer = stack.Children.OfType<Border>().FirstOrDefault();
+            if (imgContainer == null) return;
+
+            var image = new Image { Source = thumb, Stretch = Stretch.Uniform };
+            RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+            imgContainer.Child = image;
         }
 
         /// <summary>ファイルを既定のアプリで開く</summary>
