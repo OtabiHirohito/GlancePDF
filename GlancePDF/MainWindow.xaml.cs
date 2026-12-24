@@ -652,6 +652,7 @@ namespace GlancePDF
             stack.Children.Add(label);
             card.Child = stack;
             card.MouseLeftButtonUp += (_, _) => OpenPdf(pdfPath);
+            card.ContextMenu = CreateThumbnailContextMenu(pdfPath);
 
             ThumbnailPanel.Children.Add(card);
 
@@ -687,6 +688,87 @@ namespace GlancePDF
             {
                 MessageBox.Show($"PDFを開けませんでした:\n{ex.Message}", "エラー", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        /// <summary>サムネイルの右クリックメニューを生成します。</summary>
+        private ContextMenu CreateThumbnailContextMenu(string pdfPath)
+        {
+            var menu = new ContextMenu
+            {
+                Style = (Style)Resources["ThumbContextMenuStyle"]
+            };
+            var itemStyle = (Style)Resources["ThumbContextMenuItemStyle"];
+
+            var openItem = new MenuItem { Header = "開く", Style = itemStyle };
+            openItem.Click += (_, _) => OpenPdf(pdfPath);
+
+            var deleteItem = new MenuItem { Header = "削除", Style = itemStyle };
+            deleteItem.Click += (_, _) => DeletePdf(pdfPath);
+
+            menu.Items.Add(openItem);
+            menu.Items.Add(deleteItem);
+            return menu;
+        }
+
+        /// <summary>確認後、PDFファイルを削除（ごみ箱へ移動）してサムネイルを一覧から取り除きます。</summary>
+        private void DeletePdf(string pdfPath)
+        {
+            string fileName = Path.GetFileName(pdfPath);
+            var result = MessageBox.Show(
+                this,
+                $"「{fileName}」を削除しますか？\n\n※ ごみ箱に移動します。",
+                "削除の確認",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (result != MessageBoxResult.Yes) return;
+
+            try
+            {
+                if (File.Exists(pdfPath))
+                {
+                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+                        pdfPath,
+                        Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"削除できませんでした:\n{ex.Message}", "エラー",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            RemoveThumbnailCard(pdfPath);
+        }
+
+        /// <summary>指定PDFのサムネイルカードを一覧と管理状態から取り除きます。</summary>
+        private void RemoveThumbnailCard(string pdfPath)
+        {
+            if (!_thumbCards.TryGetValue(pdfPath, out var state)) return;
+
+            state.LoadCts?.Cancel();
+            _thumbCards.Remove(pdfPath);
+            _thumbOrder.Remove(state);
+            ThumbnailPanel.Children.Remove(state.Card);
+
+            if (_thumbTotal > 0) _thumbTotal--;
+            if (_thumbLoaded > 0) _thumbLoaded--;
+
+            if (_thumbCards.Count == 0)
+            {
+                _thumbTotal = 0;
+                _thumbLoaded = 0;
+                ShowState("nopdf");
+                SetStatusBar("このフォルダにPDFファイルはありません");
+                return;
+            }
+
+            ScheduleViewportRequest();
+            SetStatusBar(_thumbLoaded >= _thumbTotal
+                ? $"完了 — {_thumbTotal} 件のPDFを表示しています"
+                : $"表示中... {_thumbLoaded} / {_thumbTotal}（スクロールで続きを読み込みます）");
         }
 
         /// <summary>指定された階層まで再帰的にPDFファイルを検索します</summary>
