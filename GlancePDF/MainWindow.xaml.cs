@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -11,6 +12,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Threading;
 
 namespace GlancePDF
@@ -46,7 +48,7 @@ namespace GlancePDF
         private sealed class ThumbnailCardState
         {
             public Border Card { get; init; } = null!;
-            public string Path { get; init; } = string.Empty;
+            public string Path { get; set; } = string.Empty;
             public int LoadedGeneration { get; set; } = -1;
             public CancellationTokenSource? LoadCts { get; set; }
         }
@@ -651,13 +653,13 @@ namespace GlancePDF
             stack.Children.Add(imgContainer);
             stack.Children.Add(label);
             card.Child = stack;
-            card.MouseLeftButtonUp += (_, _) => OpenPdf(pdfPath);
-            card.ContextMenu = CreateThumbnailContextMenu(pdfPath);
-
-            ThumbnailPanel.Children.Add(card);
 
             // 遅延読み込み用にカードとパスの対応を保持
             var state = new ThumbnailCardState { Card = card, Path = pdfPath };
+            card.MouseLeftButtonUp += (_, _) => OpenPdf(state.Path);
+            card.ContextMenu = CreateThumbnailContextMenu(state);
+
+            ThumbnailPanel.Children.Add(card);
             _thumbCards[pdfPath] = state;
             _thumbOrder.Add(state);
         }
@@ -691,7 +693,7 @@ namespace GlancePDF
         }
 
         /// <summary>サムネイルの右クリックメニューを生成します。</summary>
-        private ContextMenu CreateThumbnailContextMenu(string pdfPath)
+        private ContextMenu CreateThumbnailContextMenu(ThumbnailCardState state)
         {
             var menu = new ContextMenu
             {
@@ -699,15 +701,127 @@ namespace GlancePDF
             };
             var itemStyle = (Style)Resources["ThumbContextMenuItemStyle"];
 
+            // 各項目は state.Path を参照するため、リネーム後も新しいパスで動作する
             var openItem = new MenuItem { Header = "開く", Style = itemStyle };
-            openItem.Click += (_, _) => OpenPdf(pdfPath);
+            openItem.Click += (_, _) => OpenPdf(state.Path);
+
+            var renameItem = new MenuItem { Header = "名前の変更", Style = itemStyle };
+            renameItem.Click += (_, _) => RenamePdf(state);
+
+            var propertiesItem = new MenuItem { Header = "プロパティ", Style = itemStyle };
+            propertiesItem.Click += (_, _) => ShowPdfProperties(state.Path);
 
             var deleteItem = new MenuItem { Header = "削除", Style = itemStyle };
-            deleteItem.Click += (_, _) => DeletePdf(pdfPath);
+            deleteItem.Click += (_, _) => DeletePdf(state.Path);
 
             menu.Items.Add(openItem);
+            menu.Items.Add(renameItem);
+            menu.Items.Add(propertiesItem);
             menu.Items.Add(deleteItem);
             return menu;
+        }
+
+        /// <summary>ダイアログで入力された新しい名前でPDFファイルをリネームします。</summary>
+        private void RenamePdf(ThumbnailCardState state)
+        {
+            string oldPath = state.Path;
+            if (!File.Exists(oldPath))
+            {
+                MessageBox.Show(this, "ファイルが見つかりません。", "GlancePDF",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var dialog = new RenameDialog(Path.GetFileNameWithoutExtension(oldPath)) { Owner = this };
+            if (dialog.ShowDialog() != true) return;
+
+            string baseName = dialog.NewFileName;
+            if (baseName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                baseName = baseName[..^4].TrimEnd();
+            }
+
+            if (string.IsNullOrWhiteSpace(baseName) ||
+                baseName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                baseName.EndsWith('.'))
+            {
+                MessageBox.Show(this, "このファイル名は使用できません。", "GlancePDF",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string directory = Path.GetDirectoryName(oldPath) ?? string.Empty;
+            string newName = baseName + ".pdf";
+            string newPath = Path.Combine(directory, newName);
+
+            if (string.Equals(oldPath, newPath, StringComparison.OrdinalIgnoreCase)) return;
+
+            if (File.Exists(newPath))
+            {
+                MessageBox.Show(this, $"「{newName}」は既に存在します。", "GlancePDF",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                File.Move(oldPath, newPath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"名前を変更できませんでした:\n{ex.Message}", "エラー",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            UpdateThumbnailPath(state, newPath);
+        }
+
+        /// <summary>リネーム後のパスをカード・管理状態・表示ラベルへ反映します。</summary>
+        private void UpdateThumbnailPath(ThumbnailCardState state, string newPath)
+        {
+            string oldPath = state.Path;
+            _thumbCards.Remove(oldPath);
+            state.Path = newPath;
+            _thumbCards[newPath] = state;
+
+            state.Card.Tag = newPath;
+            state.Card.ToolTip = newPath;
+
+            if (state.Card.Child is StackPanel stack)
+            {
+                var label = stack.Children.OfType<TextBlock>().FirstOrDefault();
+                if (label != null) label.Text = Path.GetFileNameWithoutExtension(newPath);
+            }
+
+            SetStatusBar($"{Path.GetFileName(oldPath)} を {Path.GetFileName(newPath)} に変更しました");
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool SHObjectProperties(IntPtr hwnd, uint shopObjectType, string pszObjectName, string? pszPropertyPage);
+
+        private const uint SHOP_FILEPATH = 2;
+
+        /// <summary>Windows標準のファイルプロパティダイアログを表示します。</summary>
+        private void ShowPdfProperties(string pdfPath)
+        {
+            if (!File.Exists(pdfPath))
+            {
+                MessageBox.Show(this, "ファイルが見つかりません。", "GlancePDF",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                var hwnd = new WindowInteropHelper(this).Handle;
+                SHObjectProperties(hwnd, SHOP_FILEPATH, pdfPath, null);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"プロパティを表示できませんでした:\n{ex.Message}", "エラー",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         /// <summary>確認後、PDFファイルを削除（ごみ箱へ移動）してサムネイルを一覧から取り除きます。</summary>
